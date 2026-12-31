@@ -85,7 +85,7 @@ st.session_state.setdefault("active_name", None)
 st.session_state.setdefault("seq_input", EXAMPLES["Human insulin precursor"])
 st.session_state.setdefault("name_input", "Human insulin precursor")
 st.session_state.setdefault("token_input", "")
-st.session_state.setdefault("model_input", MODELS[0])
+st.session_state.setdefault("acc_input", "P01308")
 st.session_state.setdefault("example_choice", "Human insulin precursor")
 
 
@@ -167,6 +167,42 @@ def fold_sequence(seq: str, model: str, _token: str) -> str:
             last_err = str(e)
         except ValueError as e:                          # bad JSON
             last_err = f"Invalid response: {e}"
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(last_err)
+
+
+AFDB_API = "https://alphafold.ebi.ac.uk/api/prediction/"
+UNIPROT_RE = re.compile(
+    r"^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$"
+)
+
+
+@st.cache_data(show_spinner=False, ttl=60 * 60 * 24)
+def fetch_alphafold_db(accession: str):
+    """Download a pre-computed AlphaFold DB model by UniProt accession (free, no key)."""
+    last_err = "unknown error"
+    for attempt in range(3):
+        try:
+            r = requests.get(AFDB_API + accession, timeout=60)
+            if r.status_code == 404:
+                raise RuntimeError(f"No AlphaFold DB model exists for UniProt ID {accession}.")
+            if r.status_code == 200:
+                entries = r.json()
+                if not entries:
+                    raise RuntimeError(f"No AlphaFold DB model exists for UniProt ID {accession}.")
+                entry = entries[0]
+                p = requests.get(entry["pdbUrl"], timeout=120)
+                if p.status_code == 200 and "ATOM" in p.text:
+                    meta = {k: entry.get(k) for k in
+                            ("entryId", "gene", "uniprotDescription", "organismScientificName", "latestVersion")}
+                    return p.text, meta
+                last_err = f"Could not download model file (HTTP {p.status_code})."
+            else:
+                last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+        except requests.RequestException as e:
+            last_err = str(e)
+        except (ValueError, KeyError) as e:
+            last_err = f"Unexpected response: {e}"
         time.sleep(2 * (attempt + 1))
     raise RuntimeError(last_err)
 
@@ -360,48 +396,87 @@ st.markdown(
 # --------------------------------------------------------------------------
 # Sidebar: input, prediction, history
 # --------------------------------------------------------------------------
+def _unique_name(name):
+    base, k = name, 2
+    while name in st.session_state.results:
+        name, k = f"{base} ({k})", k + 1
+    return name
+
+
+def _store(result, name):
+    st.session_state.results[name] = result
+    st.session_state.active_name = name
+
+
 with st.sidebar:
     st.title("Input")
-    st.selectbox(
-        "Load example", ["Custom"] + list(EXAMPLES), key="example_choice", on_change=load_example
+    source = st.radio(
+        "Structure source",
+        ["ESMFold2 (any sequence)", "AlphaFold DB (UniProt ID)"],
+        help="ESMFold2 predicts a new structure from any sequence. AlphaFold DB downloads the "
+             "pre-computed AlphaFold model of a known UniProt protein (free, instant).",
     )
-    st.text_area(
-        "Amino-acid sequence (plain or FASTA)", key="seq_input", height=220,
-        help=f"{MIN_LEN}-{MAX_LEN} residues, standard 20 amino acids only.",
-    )
-    st.text_input("Protein name", key="name_input")
 
-    with st.expander("API settings", expanded=not _default_token()):
-        st.text_input(
-            "BioHub API token", type="password", key="token_input",
-            help="Get a token at biohub.ai. You can also set BIOHUB_API_TOKEN or "
-                 "add it to .streamlit/secrets.toml.",
+    if source.startswith("AlphaFold"):
+        st.text_input("UniProt accession", key="acc_input", help="e.g. P01308 (insulin), P04637 (p53), P42212 (GFP)")
+        acc = st.session_state.acc_input.strip().upper()
+        acc_ok = bool(UNIPROT_RE.match(acc))
+        if acc and not acc_ok:
+            st.error("That doesn't look like a UniProt accession (example: P01308).")
+        if st.button("⬇️ Fetch AlphaFold model", type="primary", disabled=not acc_ok):
+            try:
+                with st.spinner("Downloading from AlphaFold DB…"):
+                    pdb_str, meta = fetch_alphafold_db(acc)
+                    result = analyze_structure(pdb_str, "")
+                    aa_seq = "".join(a for a in result["residues"]["AA"] if a in STANDARD_AA)
+                    label = meta.get("gene") or meta.get("uniprotDescription") or acc
+                    name = _unique_name(f"{label} ({acc}) - AlphaFold DB")
+                    result.update(name=name, seq=aa_seq, pdb=pdb_str, props=sequence_properties(aa_seq))
+                _store(result, name)
+                st.success(f"Loaded {meta.get('entryId', acc)} (model v{meta.get('latestVersion')}).")
+            except Exception as e:
+                st.error(f"Could not load AlphaFold model: {e}")
+    else:
+        st.selectbox(
+            "Load example", ["Custom"] + list(EXAMPLES), key="example_choice", on_change=load_example
         )
-        st.selectbox("Model", MODELS, key="model_input")
-    token = st.session_state.token_input.strip() or _default_token()
+        st.text_area(
+            "Amino-acid sequence (plain or FASTA)", key="seq_input", height=220,
+            help=f"{MIN_LEN}-{MAX_LEN} residues, standard 20 amino acids only.",
+        )
+        st.text_input("Protein name", key="name_input")
 
-    seq, header, problems = parse_sequence(st.session_state.seq_input)
-    st.caption(f"Cleaned sequence length: **{len(seq)}** aa")
-    for p in problems:
-        st.error(p)
+        SERVER_TOKEN = _default_token()          # set once by the app owner (secrets / env)
+        model = MODELS[0]
+        token = SERVER_TOKEN
+        if not SERVER_TOKEN:
+            # Only shown when the owner has not configured a token (e.g. first local run)
+            with st.expander("⚙️ Owner setup: API token", expanded=True):
+                st.caption(
+                    "Add `BIOHUB_API_TOKEN` to `.streamlit/secrets.toml` (or Streamlit Cloud "
+                    "Secrets) once, and this box disappears for everyone."
+                )
+                token = st.text_input("BioHub API token", type="password", key="token_input").strip()
 
-    if not token:
-        st.warning("Enter your BioHub API token above to enable predictions.")
-    if st.button("⏳ Predict structure", type="primary", disabled=bool(problems) or not token):
-        name = st.session_state.name_input.strip() or header or "Protein"
-        base_name, k = name, 2
-        while name in st.session_state.results:
-            name, k = f"{base_name} ({k})", k + 1
-        try:
-            with st.spinner("Predicting structure with ESMFold2…"):
-                pdb_str = fold_sequence(seq, st.session_state.model_input, token)
-                result = analyze_structure(pdb_str, seq)
-            result.update(name=name, seq=seq, pdb=pdb_str, props=sequence_properties(seq))
-            st.session_state.results[name] = result
-            st.session_state.active_name = name
-            st.success("Prediction complete!")
-        except Exception as e:
-            st.error(f"Prediction failed: {e}")
+        seq, header, problems = parse_sequence(st.session_state.seq_input)
+        st.caption(f"Cleaned sequence length: **{len(seq)}** aa")
+        for p in problems:
+            st.error(p)
+
+        if not token:
+            st.warning("ESMFold2 is unavailable: no API token is configured. "
+                       "You can still use the AlphaFold DB source.")
+        if st.button("⏳ Predict structure", type="primary", disabled=bool(problems) or not token):
+            name = _unique_name(st.session_state.name_input.strip() or header or "Protein")
+            try:
+                with st.spinner("Predicting structure with ESMFold2…"):
+                    pdb_str = fold_sequence(seq, model, token)
+                    result = analyze_structure(pdb_str, seq)
+                result.update(name=name, seq=seq, pdb=pdb_str, props=sequence_properties(seq))
+                _store(result, name)
+                st.success("Prediction complete!")
+            except Exception as e:
+                st.error(f"Prediction failed: {e}")
 
     if st.session_state.results:
         st.divider()
@@ -560,6 +635,10 @@ with tab_about:
         f"""
 **PRo-EDICTOR** predicts protein 3D structures from amino-acid sequences using
 [ESMFold](https://docs.biohub.ai/api/protein/models/fold) via the BioHub (ESMFold2) API, which requires a free API token.
+
+**Two sources**
+- **ESMFold2** folds any new sequence (needs the owner's API token).
+- **AlphaFold DB** downloads the pre-computed [AlphaFold](https://alphafold.ebi.ac.uk) model of a known protein by UniProt accession (free, no key). AlphaFold cannot fold arbitrary new sequences through a public API.
 
 **Notes**
 - Sequences of {MIN_LEN}-{MAX_LEN} residues with the 20 standard amino acids are supported.
