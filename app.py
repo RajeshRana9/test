@@ -4,6 +4,7 @@ PRo-EDICTOR  -  Protein 3D structure prediction & analysis (ESMFold + Streamlit)
 Developed by Rajesh Rana, Department of Bioinformatics, CPGS, OUAT
 """
 import io
+import os
 import re
 import time
 
@@ -21,8 +22,9 @@ import streamlit.components.v1 as components
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
-API_URL = "https://api.esmatlas.com/foldSequence/v1/pdb/"
-MIN_LEN, MAX_LEN = 10, 400          # ESM Atlas API limit is ~400 residues
+API_URL = "https://biohub.ai/api/v1/fold"   # ESMFold2 (replaced the old ESM Atlas endpoint)
+MODELS = ["esmfold2.1-fast"]
+MIN_LEN, MAX_LEN = 10, 768          # BioHub fold endpoint accepts up to 768 tokens
 STANDARD_AA = set("ACDEFGHIKLMNPQRSTVWY")
 
 AA3_TO_1 = {
@@ -82,6 +84,8 @@ st.session_state.setdefault("results", {})          # name -> result dict
 st.session_state.setdefault("active_name", None)
 st.session_state.setdefault("seq_input", EXAMPLES["Human insulin precursor"])
 st.session_state.setdefault("name_input", "Human insulin precursor")
+st.session_state.setdefault("token_input", "")
+st.session_state.setdefault("model_input", MODELS[0])
 st.session_state.setdefault("example_choice", "Human insulin precursor")
 
 
@@ -113,8 +117,17 @@ def parse_sequence(raw: str):
     if len(seq) < MIN_LEN:
         problems.append(f"Sequence too short ({len(seq)} aa). Minimum is {MIN_LEN}.")
     if len(seq) > MAX_LEN:
-        problems.append(f"Sequence too long ({len(seq)} aa). The ESM Atlas API accepts up to {MAX_LEN}.")
+        problems.append(f"Sequence too long ({len(seq)} aa). The BioHub API accepts up to {MAX_LEN}.")
     return seq, header, problems
+
+
+def _default_token() -> str:
+    """Token from Streamlit secrets or environment (never hard-code it)."""
+    try:
+        tok = st.secrets.get("BIOHUB_API_TOKEN", "")
+    except Exception:
+        tok = ""
+    return tok or os.environ.get("BIOHUB_API_TOKEN", "")
 
 
 def load_example():
@@ -128,24 +141,32 @@ def load_example():
 # Helpers: prediction & structure analysis
 # --------------------------------------------------------------------------
 @st.cache_data(show_spinner=False, ttl=60 * 60 * 24)
-def fold_sequence(seq: str) -> str:
-    """Call ESMFold API (cached per sequence, with retries and timeout)."""
+def fold_sequence(seq: str, model: str, _token: str) -> str:
+    """Call the BioHub ESMFold2 API (cached per sequence+model; token not part of the cache key)."""
     last_err = "unknown error"
     for attempt in range(3):
         try:
             r = requests.post(
                 API_URL,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                data=seq,
+                headers={"Authorization": f"Bearer {_token}", "Content-Type": "application/json"},
+                json={"model": model, "sequence": seq, "include_pdb": True},
                 timeout=300,
             )
-            if r.status_code == 200 and "ATOM" in r.text:
-                return r.text
-            last_err = f"HTTP {r.status_code}: {r.text[:200]}"
-            if r.status_code in (400, 413, 422):    # bad input - retrying won't help
+            if r.status_code == 200:
+                pdb_text = r.json().get("pdb")
+                if pdb_text and "ATOM" in pdb_text:
+                    return pdb_text
+                last_err = "API response did not contain a PDB structure."
+                break
+            if r.status_code in (401, 403):
+                raise RuntimeError("Authentication failed - check your BioHub API token.")
+            last_err = f"HTTP {r.status_code}: {r.text[:300]}"
+            if r.status_code in (400, 410, 413, 422):    # retrying won't help
                 break
         except requests.RequestException as e:
             last_err = str(e)
+        except ValueError as e:                          # bad JSON
+            last_err = f"Invalid response: {e}"
         time.sleep(2 * (attempt + 1))
     raise RuntimeError(last_err)
 
@@ -350,19 +371,30 @@ with st.sidebar:
     )
     st.text_input("Protein name", key="name_input")
 
+    with st.expander("API settings", expanded=not _default_token()):
+        st.text_input(
+            "BioHub API token", type="password", key="token_input",
+            help="Get a token at biohub.ai. You can also set BIOHUB_API_TOKEN or "
+                 "add it to .streamlit/secrets.toml.",
+        )
+        st.selectbox("Model", MODELS, key="model_input")
+    token = st.session_state.token_input.strip() or _default_token()
+
     seq, header, problems = parse_sequence(st.session_state.seq_input)
     st.caption(f"Cleaned sequence length: **{len(seq)}** aa")
     for p in problems:
         st.error(p)
 
-    if st.button("⏳ Predict structure", type="primary", disabled=bool(problems)):
+    if not token:
+        st.warning("Enter your BioHub API token above to enable predictions.")
+    if st.button("⏳ Predict structure", type="primary", disabled=bool(problems) or not token):
         name = st.session_state.name_input.strip() or header or "Protein"
         base_name, k = name, 2
         while name in st.session_state.results:
             name, k = f"{base_name} ({k})", k + 1
         try:
-            with st.spinner("Predicting structure with ESMFold…"):
-                pdb_str = fold_sequence(seq)
+            with st.spinner("Predicting structure with ESMFold2…"):
+                pdb_str = fold_sequence(seq, st.session_state.model_input, token)
                 result = analyze_structure(pdb_str, seq)
             result.update(name=name, seq=seq, pdb=pdb_str, props=sequence_properties(seq))
             st.session_state.results[name] = result
@@ -527,7 +559,7 @@ with tab_about:
     st.markdown(
         f"""
 **PRo-EDICTOR** predicts protein 3D structures from amino-acid sequences using
-[ESMFold](https://esmatlas.com/about#api) via the ESM Metagenomic Atlas API.
+[ESMFold](https://docs.biohub.ai/api/protein/models/fold) via the BioHub (ESMFold2) API, which requires a free API token.
 
 **Notes**
 - Sequences of {MIN_LEN}-{MAX_LEN} residues with the 20 standard amino acids are supported.
